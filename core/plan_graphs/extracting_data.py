@@ -3,6 +3,8 @@ from pathlib import Path
 from typing import Union, Optional, List, Tuple
 import openpyxl
 from typing import Union, Optional
+from openpyxl.utils import range_boundaries
+from openpyxl.worksheet.cell_range import CellRange
 
 def universal_multiheader_extractor(
         filepath: Union[str, Path],
@@ -144,74 +146,111 @@ def your_custom_data_processor(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+from openpyxl.utils import range_boundaries
+from openpyxl.worksheet.cell_range import CellRange
+
+
 def crop_excel_rows(
         input_path: Union[str, Path],
         output_path: Union[str, Path],
-        start_row: int = 1,  # первая строка, которую оставляем (нумерация Excel: 1, 2, 3...)
-        end_row: Optional[int] = None,  # последняя строка, которую оставляем (включительно)
-        sheet_name: Union[str, int] = 0,  # имя листа или номер (0 = первый лист)
-        create_new_file: bool = True,  # True → новый файл, False → перезаписать исходный
+        start_row: int = 1,
+        end_row: Optional[int] = None,
+        sheet_name: Union[str, int] = 0,
+        create_new_file: bool = True,
+        keep_only_this_sheet: bool = True,   # ← НОВЫЙ ПАРАМЕТР
 ) -> None:
-    """
-    Урезает excel-файл, оставляя только строки от start_row до end_row включительно.
 
-    Примеры:
-        crop_excel_rows("отчет.xlsx", "отчет_урезанный.xlsx", start_row=10, end_row=27)
-        crop_excel_rows("план.xlsx", "план_только_данные.xlsx", 5, 48, sheet_name="Лист2")
-    """
     input_path = Path(input_path)
     if not input_path.is_file():
         raise FileNotFoundError(f"Файл не найден: {input_path}")
 
-    # Если не указан output_path → создаём рядом с суффиксом _cropped
     if output_path is None:
         output_path = input_path.with_stem(input_path.stem + "_cropped")
 
     output_path = Path(output_path)
 
-    # Если не хотим перезаписывать исходный файл
-    if not create_new_file and output_path.samefile(input_path):
-        raise ValueError("Нельзя перезаписывать исходный файл без create_new_file=True")
+    wb = openpyxl.load_workbook(input_path, data_only=True)
 
-    # Загружаем книгу
-    wb = openpyxl.load_workbook(input_path, data_only=True, read_only=False)
-
-    # Выбираем лист
+    # ─────────────────────────────
+    # Выбор листа
+    # ─────────────────────────────
     if isinstance(sheet_name, int):
         ws = wb.worksheets[sheet_name]
     else:
         ws = wb[sheet_name]
 
-    # Определяем последнюю строку, если не указана
     if end_row is None:
         end_row = ws.max_row
 
-    # Проверяем корректность диапазона
     if start_row < 1:
         start_row = 1
     if end_row < start_row:
         raise ValueError("end_row должен быть >= start_row")
 
     print(f"Обрабатываем лист: {ws.title}")
-    print(f"Оставляем строки: {start_row} – {end_row}  (всего {end_row - start_row + 1} строк)")
+    print(f"Оставляем строки: {start_row} – {end_row}")
 
-    # Удаляем строки ДО нужного диапазона (с конца, чтобы индексы не сбивались)
+    # ─────────────────────────────
+    # 1. Сохраняем merged ranges
+    # ─────────────────────────────
+    original_merges = list(ws.merged_cells.ranges)
+    ws.merged_cells.ranges = []
+
+    # ─────────────────────────────
+    # 2. Удаляем строки
+    # ─────────────────────────────
     if start_row > 1:
-        # удаляем строки 1 … (start_row-1)
         ws.delete_rows(1, start_row - 1)
 
-    # Теперь нужный диапазон стал с 1-й строки → считаем, сколько осталось удалить снизу
-    rows_to_delete_from_bottom = ws.max_row - (end_row - start_row + 1)
+    rows_kept = end_row - start_row + 1
+    if ws.max_row > rows_kept:
+        ws.delete_rows(rows_kept + 1, ws.max_row - rows_kept)
 
-    if rows_to_delete_from_bottom > 0:
-        # удаляем снизу
-        ws.delete_rows(end_row - start_row + 2, rows_to_delete_from_bottom)
+    # ─────────────────────────────
+    # 3. Восстанавливаем merged ranges
+    # ─────────────────────────────
+    new_merges = []
 
-    # Сохраняем результат
+    for merge_range in original_merges:
+        min_col, min_row, max_col, max_row = range_boundaries(str(merge_range))
+
+        if max_row < start_row or min_row > end_row:
+            continue
+
+        new_min_row = max(min_row, start_row) - start_row + 1
+        new_max_row = min(max_row, end_row) - start_row + 1
+
+        if new_min_row <= new_max_row:
+            new_range = CellRange(
+                min_col=min_col,
+                min_row=new_min_row,
+                max_col=max_col,
+                max_row=new_max_row
+            )
+            new_merges.append(new_range)
+
+    for merge in new_merges:
+        ws.merge_cells(str(merge))
+
+    # ─────────────────────────────
+    # 4. Удаляем остальные листы
+    # ─────────────────────────────
+    if keep_only_this_sheet:
+        sheets_to_remove = [sheet for sheet in wb.sheetnames if sheet != ws.title]
+        for sheet in sheets_to_remove:
+            del wb[sheet]
+
+    # Активным делаем текущий лист
+    wb.active = 0
+
+    # ─────────────────────────────
+    # 5. Сохраняем файл
+    # ─────────────────────────────
     wb.save(output_path)
-    print(f"Сохранено: {output_path}")
-    print(f"Размер после обрезки: {ws.max_row} строк, {ws.max_column} столбцов")
 
+    print(f"Сохранено: {output_path}")
+    print(f"Листов в файле: {len(wb.sheetnames)}")
+    print(f"Размер: {ws.max_row} строк, {ws.max_column} столбцов")
 
 # ────────────────────────────────────────────────
 #  Примеры использования
